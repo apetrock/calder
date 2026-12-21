@@ -1,0 +1,23 @@
+[package]
+name = "calder"
+version = "0.1.0"
+edition = "2021"
+description = "Composable GPU/WGSL-ready Barnes-Hut treecode engine and field integrators (inspired by Alexander Calder)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/apetrock/calder"
+homepage = "https://apetrock.github.io/#/libgaudi/calder/fast-winding"
+readme = "README.md"
+keywords = ["barnes-hut", "treecode", "winding-number", "hss", "fmm"]
+categories = ["science", "mathematics", "simulation"]
+
+[features]
+default = []
+asawa = ["dep:asawa", "arp/asawa"]
+
+[dependencies]
+arp = { git = "https://github.com/apetrock/arp" }
+asawa = { git = "https://github.com/apetrock/asawa", optional = true }
+
+[[example]]
+name = "export_calder_toy"
+required-features = ["asawa"]
