@@ -423,6 +423,138 @@ impl HssMatrix {
         Self { tree, data }
     }
 
+    /// Symmetric matrix-free $O(N r^2)$ randomized Interpolative Decomposition HSS constructor.
+    ///
+    /// Exploits exact symmetry $K = K^T$ to halve both random probes and matrix-vector products
+    /// (`s_cols` calls to `matvec`), mirroring row skeletons/bases into column generators and
+    /// setting `B21 = B12^T`.
+    pub fn from_sym_matvec_randomized(
+        tree: HssTree,
+        kernel: impl Fn(usize, usize) -> f64,
+        matvec: impl Fn(&[f64]) -> Vec<f64>,
+        sample_rank: usize,
+        tol: f64,
+        max_rank: usize,
+    ) -> Self {
+        let n = tree.len();
+        let num_nodes = tree.node_count();
+        let mut data = vec![HssNodeData::default(); num_nodes];
+        if n == 0 || num_nodes == 0 {
+            return Self { tree, data };
+        }
+
+        if num_nodes == 1 {
+            let mut d = DenseMat::zeros(n, n);
+            for ti in 0..n {
+                let oi = tree.perm[ti];
+                for tj in ti..n {
+                    let v = kernel(oi, tree.perm[tj]);
+                    d.set(ti, tj, v);
+                    d.set(tj, ti, v);
+                }
+            }
+            data[0].d = d;
+            data[0].u = DenseMat::zeros(n, 0);
+            data[0].v = DenseMat::zeros(n, 0);
+            return Self { tree, data };
+        }
+
+        let s_cols = sample_rank.max(max_rank + 8).max(8);
+        let mut rng_o = SplitMix64(0x243F_6A88_85A3_08D3);
+        let mut omega = DenseMat::zeros(n, s_cols);
+        for i in 0..n {
+            for c in 0..s_cols {
+                omega.set(i, c, rng_o.next_normal());
+            }
+        }
+
+        let mut y_perm = DenseMat::zeros(n, s_cols);
+        let mut om_col = vec![0.0; n];
+        for c in 0..s_cols {
+            for (i, slot) in om_col.iter_mut().enumerate().take(n) {
+                *slot = omega.get(i, c);
+            }
+            let mv = tree.permute_in(&matvec(&tree.unpermute_out(&om_col)));
+            for (i, &val) in mv.iter().enumerate().take(n) {
+                y_perm.set(i, c, val);
+            }
+        }
+
+        let mut skel: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+        let mut y_skel: Vec<DenseMat> = vec![DenseMat::default(); num_nodes];
+        let mut omega_hat: Vec<DenseMat> = vec![DenseMat::default(); num_nodes];
+
+        for nid in 0..num_nodes {
+            if tree.is_leaf(nid) {
+                let r = &tree.nodes[nid].range;
+                let m = r.end - r.start;
+                let mut d_loc = DenseMat::zeros(m, m);
+                for a in 0..m {
+                    let oa = tree.perm[r.start + a];
+                    for b in a..m {
+                        let v = kernel(oa, tree.perm[r.start + b]);
+                        d_loc.set(a, b, v);
+                        d_loc.set(b, a, v);
+                    }
+                }
+                let om_loc = omega.row_slice(r.start, r.end);
+                let y_off = y_perm.row_slice(r.start, r.end).sub(&d_loc.gemm(&om_loc));
+
+                let (r_loc, u_i) = id_rows(&y_off, tol, max_rank);
+                skel[nid] = r_loc.iter().map(|&idx| r.start + idx).collect();
+                y_skel[nid] = extract_rows(&y_off, &r_loc);
+                omega_hat[nid] = u_i.gemm_at_b(&om_loc);
+
+                data[nid].d = d_loc;
+                data[nid].v = u_i.clone();
+                data[nid].u = u_i;
+            } else {
+                let c1 = tree.nodes[nid].left.unwrap();
+                let c2 = tree.nodes[nid].right.unwrap();
+
+                let s1 = &skel[c1];
+                let s2 = &skel[c2];
+                let mut b12 = DenseMat::zeros(s1.len(), s2.len());
+                for (a, &ti) in s1.iter().enumerate() {
+                    let oi = tree.perm[ti];
+                    for (b, &tj) in s2.iter().enumerate() {
+                        b12.set(a, b, kernel(oi, tree.perm[tj]));
+                    }
+                }
+                let b21 = b12.transpose();
+
+                if nid != tree.root {
+                    let y1 = y_skel[c1].sub(&b12.gemm(&omega_hat[c2]));
+                    let y2 = y_skel[c2].sub(&b21.gemm(&omega_hat[c1]));
+                    let y_cat = DenseMat::vstack(&[&y1, &y2]);
+                    let (r_loc, r_mat) = id_rows(&y_cat, tol, max_rank);
+                    let rc1 = s1.len();
+                    let r1 = r_mat.row_slice(0, rc1);
+                    let r2 = r_mat.row_slice(rc1, rc1 + s2.len());
+
+                    let mut cand = Vec::with_capacity(rc1 + s2.len());
+                    cand.extend_from_slice(s1);
+                    cand.extend_from_slice(s2);
+                    skel[nid] = r_loc.iter().map(|&idx| cand[idx]).collect();
+                    y_skel[nid] = extract_rows(&y_cat, &r_loc);
+                    omega_hat[nid] = r1
+                        .gemm_at_b(&omega_hat[c1])
+                        .add(&r2.gemm_at_b(&omega_hat[c2]));
+
+                    data[nid].w1 = r1.clone();
+                    data[nid].w2 = r2.clone();
+                    data[nid].r1 = r1;
+                    data[nid].r2 = r2;
+                }
+
+                data[nid].b12 = b12;
+                data[nid].b21 = b21;
+            }
+        }
+
+        Self { tree, data }
+    }
+
     /// Two-pass $O(N r)$ HSS matrix-vector product `y = A * x` in user index order.
     pub fn matvec(&self, x_orig: &[f64]) -> Vec<f64> {
         let n = self.tree.len();

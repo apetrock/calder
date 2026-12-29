@@ -325,3 +325,68 @@ fn hss_matrix_free_randomized_id_and_msn_rbf_interpolation() {
         );
     }
 }
+
+#[test]
+fn hss_sym_randomized_matches_dense_and_ulv_solves() {
+    let n = 160usize;
+    let golden = std::f64::consts::PI * (3.0 - 5.0_f64.sqrt());
+    let pts: Vec<Vec3<f64>> = (0..n)
+        .map(|i| {
+            let y = 1.0 - 2.0 * ((i as f64) + 0.5) / (n as f64);
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let phi = golden * (i as f64);
+            Vec3::new(r * phi.cos(), y, r * phi.sin())
+        })
+        .collect();
+
+    let adj: Vec<usize> = (0..n).collect();
+    let bvh = BvhTree::<1, f64>::from_mesh(&pts, &adj);
+    let perm = bvh.indices().to_vec();
+    let tree = HssTree::balanced_with_perm(perm.clone(), 24);
+    let tree_ref = HssTree::balanced_with_perm(perm, 24);
+
+    let kappa = 1.6_f64;
+    let ridge = 1e-3_f64;
+    let kernel = |i: usize, j: usize| -> f64 {
+        let d = (pts[i] - pts[j]).norm();
+        let val = (1.0 + kappa * d) * (-kappa * d).exp();
+        if i == j {
+            val + ridge
+        } else {
+            val
+        }
+    };
+    let mut a = DenseMat::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            a.set(i, j, kernel(i, j));
+        }
+    }
+    let hss_dense = HssMatrix::from_dense(tree_ref, &a, 1e-7, 48);
+    let mv_calls = std::cell::Cell::new(0usize);
+    let matvec_counted = |x: &[f64]| -> Vec<f64> {
+        mv_calls.set(mv_calls.get() + 1);
+        a.matvec(x)
+    };
+    let hss_sym =
+        HssMatrix::from_sym_matvec_randomized(tree, kernel, matvec_counted, 60, 1e-7, 48);
+    assert_eq!(mv_calls.get(), 60, "symmetric randomized HSS must use s_cols matvecs");
+
+    let x_vec: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29).sin()).collect();
+    let mv_ref = hss_dense.matvec(&x_vec);
+    let mv_sym = hss_sym.matvec(&x_vec);
+    assert!(
+        rel_l2(&mv_sym, &mv_ref) < 1e-5,
+        "sym randomized HSS matvec mismatch vs dense: {}",
+        rel_l2(&mv_sym, &mv_ref)
+    );
+
+    let rhs: Vec<f64> = pts
+        .iter()
+        .map(|&p| p[0].sin() * p[1].cos() + 0.5 * p[2] * p[2])
+        .collect();
+    let ulv = HssUlvFactor::factor(&hss_sym);
+    let sol = ulv.solve(&rhs);
+    let res = rel_l2(&a.matvec(&sol), &rhs);
+    assert!(res < 1e-5, "sym randomized HSS ULV true residual too high: {res}");
+}

@@ -152,8 +152,17 @@ impl HssTree {
 
     /// Balanced binary cluster tree over identity permutation `0..n` with leaf cap `leaf_size`.
     pub fn balanced(n: usize, leaf_size: usize) -> Self {
-        let perm: Vec<usize> = (0..n).collect();
-        let inv_perm = perm.clone();
+        Self::balanced_with_perm((0..n).collect(), leaf_size)
+    }
+
+    /// Balanced binary cluster tree (depth O(log N)) preserving the supplied permutation `perm`
+    /// (e.g. a Morton/BVH ordering) with leaf sizes bounded by `leaf_size`.
+    pub fn balanced_with_perm(perm: Vec<usize>, leaf_size: usize) -> Self {
+        let n = perm.len();
+        let mut inv_perm = vec![0usize; n];
+        for (tree_i, &orig_i) in perm.iter().enumerate() {
+            inv_perm[orig_i] = tree_i;
+        }
         if n == 0 {
             return Self {
                 nodes: Vec::new(),
